@@ -11,6 +11,8 @@ on:
 
 jobs:
   deploy:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,14 +20,11 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.12'
 
       - name: Install dependencies
         run: |
-          pip install mkdocs
-          pip install mkdocstrings-python
-          pip install mkdocstrings
-          pip install mkdocs-material
+          pip install "mkdocs<2" mkdocs-material "mkdocstrings[python]"
 
       - name: Build site
         run: |
