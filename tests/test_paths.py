@@ -76,7 +76,8 @@ def test_windows_bytes_and_bracket_diagnostics(tmp_path, monkeypatch):
     (folder / "损坏.obs").write_bytes(b"invalid RINEX")
     pattern = str(folder / "*.obs")
     encodings = ["utf-8"]
-    if pattern.encode("mbcs").decode("mbcs") == pattern:
+    sample_names = pattern + "损坏观测"
+    if sample_names.encode("mbcs", "replace").decode("mbcs", "replace") == sample_names:
         encodings.append("mbcs")
     for encoding in encodings:
         with pytest.warns(RuntimeWarning, match="could not read") as messages:
