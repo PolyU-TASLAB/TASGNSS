@@ -14,6 +14,10 @@ __all__ = [
     "arr_select",
     "nextobsf",
     "gettgd",
+    "gogps_variance",
+    "gogps_weight",
+    "rtklib_variance",
+    "rtklib_weight",
     "goGPSvar",
     "goGPSW",
     "RTKLIBvar",
@@ -33,7 +37,7 @@ __all__ = [
     "pseudorange_observe_func",
     "preprocess_obs",
     "wls_pnt_pos",
-    "ekf_pnt_pos",
+    "wls_pnt_pos_vel",
     "huber_kernel_factory",
     "irls_pnt_pos"
 ]

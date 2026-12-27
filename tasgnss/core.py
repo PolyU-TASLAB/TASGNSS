@@ -1,4 +1,5 @@
 import os
+import weakref
 rtklib_version = os.getenv("rtklib", "origin").lower()
 if rtklib_version == "demo5":
     import pyrtklib5 as prl
@@ -10,6 +11,13 @@ import pymap3d as p3d
 
 SYS = {'G':prl.SYS_GPS,'C':prl.SYS_CMP,'E':prl.SYS_GAL,'R':prl.SYS_GLO,'J':prl.SYS_QZS,'I':prl.SYS_IRN,'1':prl.SYS_SBS}
 SYS_NAME = ('G','C','E','R','J','I','1')
+
+_SNR_UNIT = getattr(prl, "SNR_UNIT", 1.0)
+_FREQ1 = getattr(prl, "FREQ1", getattr(prl, "FREQL1", 1.57542e9))
+_FREQ2 = getattr(prl, "FREQ2", getattr(prl, "FREQL2", 1.22760e9))
+_FREQ5 = getattr(prl, "FREQ5", getattr(prl, "FREQL5", 1.17645e9))
+_FREQ7 = getattr(prl, "FREQ7", getattr(prl, "FREQE5b", 1.20714e9))
+_FREQ9 = getattr(prl, "FREQ9", getattr(prl, "FREQs", 2.492028e9))
 
 cache_data = {}
 
@@ -407,65 +415,105 @@ def gettgd(sat, nav, type):
     sys_name = prl.Arr1Dchar(4)
     prl.satno2id(sat,sys_name)
     sys = SYS[sys_name.ptr[0]]
-    eph = nav.eph
-    geph = nav.geph
-    if sys == prl.SYS_GLO:
-        for i in range(nav.ng):
-            if geph[i].sat == sat:
-                break
-        return 0.0 if i >= nav.ng else -geph[i].dtaun * prl.CLIGHT
+    glonass = sys == prl.SYS_GLO
+    records = nav.geph if glonass else nav.eph
+    for i in range(nav.ng if glonass else nav.n):
+        record = records[i]
+        if record.sat == sat:
+            delay = -record.dtaun if glonass else record.tgd[type]
+            return delay * prl.CLIGHT
+    return 0.0
+
+
+# The paper profile preserves TASGNSS's historical calibration. MATLAB refers
+# to the combined standalone model in goGPS_MATLAB legacy, not its PPP engine.
+def gogps_variance(snr, elevation, *, model="paper"):
+    """Return goGPS variance factors for one epoch (dB-Hz, radians).
+
+    Pass arrays for the MATLAB epoch-wide fallback. Its combined model uses
+    a=30. The default paper model uses a=20. Both set the whole factor to 1
+    for each observation with SNR >= 50.
+    """
+    if model not in ("paper", "matlab"):
+        raise ValueError("goGPS model must be 'paper' or 'matlab'")
+    snr, elevation = np.broadcast_arrays(np.asarray(snr, dtype=float),
+                                         np.asarray(elevation, dtype=float))
+    if not np.isfinite(snr).all() or not np.isfinite(elevation).all():
+        raise ValueError("SNR and elevation must be finite")
+    if model == "matlab" and (not snr.any() or not elevation.any()):
+        factor = np.ones_like(snr)
     else:
-        for i in range(nav.n):
-            if eph[i].sat == sat:
-                break
-        return 0.0 if i >= nav.n else eph[i].tgd[type] * prl.CLIGHT
+        a = 20.0 if model == "paper" else 30.0
+        # Interpolate the SNR correction between (10, 30) and (50, 1).
+        gap = np.maximum(50.0 - snr, 0.0)
+        correction = 10.0 ** (gap / a) * (1 + (30 / 10.0 ** (40 / a) - 1) * gap / 40)
+        with np.errstate(divide="ignore"):
+            factor = np.where(snr >= 50, 1.0, correction / np.sin(elevation)**2)
+    return factor.item() if factor.ndim == 0 else factor
 
 
-#  variance models, including goGPS and RTKLIB
-def goGPSvar(S,el):
-    A = 30
-    a = 20
-    s_0 = 10
-    s_1 = 50
-    def k1(s):
-        return -(s - s_1) / a
-
-    def k2(s):
-        return (s - s_1) / (s_0 - s_1)
-
-    def w(S, theta):
-        if S < s_1:
-            return (1 / np.sin(theta)**2) * (10**k1(S) * ((A / 10**k1(s_0) - 1) * k2(S) + 1))
-        else:
-            return 1
-    return w(S,el)
-
-def goGPSW(in_data):
-    ret = []
-    for i in in_data:
-        ret.append(1/goGPSvar(i[0],i[1]))
-    ret = np.array(ret)
-    return ret
+def gogps_weight(snr, elevation, *, model="paper"):
+    """Return statistical weights for wls_pnt_pos(weight=...)."""
+    return 1.0 / gogps_variance(snr, elevation, model=model)
 
 
+def goGPSvar(S, el, *, model="paper"):
+    """Return the goGPS variance factor for SNR in dB-Hz and elevation in radians."""
+    return gogps_variance(S, el, model=model)
 
-def RTKLIBvar(el,sys):
-    if sys in ['R']:
-        fact = 1.5
+
+def goGPSW(in_data, *, model="paper"):
+    """Return inverse variance factors for rows of (SNR in dB-Hz, elevation in radians)."""
+    rows = np.asarray(list(in_data), dtype=float)
+    if rows.size == 0:
+        return np.empty(0)
+    return gogps_weight(rows[:, 0], rows[:, 1], model=model)
+
+
+def rtklib_variance(elevation, system, *, model="rtklib"):
+    """Default single-frequency pseudorange measurement variance in m².
+
+    This is the elevation term only, before adding satellite, code bias,
+    ionospheric and tropospheric variances. Elevations are in radians.
+    Use model="legacy" to reproduce the old TASGNSS squared-sine denominator.
+    """
+    if model not in ("rtklib", "legacy"):
+        raise ValueError("RTKLIB model must be 'rtklib' or 'legacy'")
+    opt = prl.prcopt_default
+    err = opt.err
+    demo5 = model == "rtklib" and rtklib_version == "demo5"
+    ratio = opt.eratio[0] if demo5 else err[0]
+    el, sys = np.broadcast_arrays(np.asarray(elevation, dtype=float), np.asarray(system))
+    if not np.isfinite(el).all():
+        raise ValueError("Elevation must be finite")
+    sine = np.sin(np.maximum(el, 5 * prl.D2R))
+    factor = np.where(sys == "R", 1.5, 1.0)
+    if model == "legacy":
+        sine = sine**2
     else:
-        fact = 1
-    if el < 5*prl.D2R:
-        el = 5*prl.D2R
-    err = prl.prcopt_default.err
-    varr=(err[0]**2)*((err[1]**2)+((err[2])/np.sin(el))**2)
-    return (fact**2)*varr
+        factor = np.where((sys == "1") | (sys == "S"), 3.0, factor)
+        if demo5:
+            factor = np.where(sys == "I", 1.5, factor)
+    var = (factor * ratio)**2 * (err[1]**2 + err[2]**2 / sine)
+    return var.item() if var.ndim == 0 else var
 
-def RTKLIBW(in_data):
-    ret = []
-    for i in in_data:
-        ret.append(1/RTKLIBvar(i[1],i[0]))
-    ret = np.array(ret)
-    return ret
+
+def rtklib_weight(elevation, system, *, model="rtklib"):
+    """Return inverse RTKLIB measurement variances for wls_pnt_pos(weight=...)."""
+    return 1.0 / rtklib_variance(elevation, system, model=model)
+
+
+def RTKLIBvar(el, sys, *, model="rtklib"):
+    """Return the measurement variance for elevation in radians and system letter."""
+    return rtklib_variance(el, sys, model=model)
+
+
+def RTKLIBW(in_data, *, model="rtklib"):
+    """Return inverse variances for rows of (system letter, elevation in radians)."""
+    rows = np.asarray(list(in_data), dtype=object)
+    if rows.size == 0:
+        return np.empty(0)
+    return rtklib_weight(rows[:, 1], rows[:, 0], model=model)
 
 
 # Transformation functions between different coordinate systems
@@ -591,22 +639,16 @@ def read_obs(rcv, eph, opt = "", ref=None):
     obs = prl.obs_t()
     nav = prl.nav_t()
     sta = prl.sta_t()
-    if type(rcv) is list:
-        for r in rcv:
-            prl.readrnx(r,1,opt,obs,nav,sta)
-    else:
-        prl.readrnx(rcv,1,opt,obs,nav,sta)
-    if type(eph) is list:
-        for f in eph:
-            prl.readrnx(f,2,opt,obs,nav,sta)
-    else:
-        prl.readrnx(eph,2,opt,obs,nav,sta)
-    if ref:
-        if type(ref) is list:
-            for r in ref:
-                prl.readrnx(r,2,opt,obs,nav,sta)
-        else:
-            prl.readrnx(ref,2,opt,obs,nav,sta)
+    for files, receiver in ((rcv, 1), (eph, 2), (ref or None, 2)):
+        if files is None:
+            continue
+        for path in files if isinstance(files, (list, tuple)) else (files,):
+            if isinstance(path, os.PathLike):
+                path = os.fspath(path)
+            if os.name == "nt" and isinstance(path, str):
+                # Older RTKLIB wildcard expansion only recognizes backslashes.
+                path = path.replace("/", os.sep)
+            prl.readrnx(path, receiver, opt, obs, nav, sta)
     return obs,nav,sta
 
 
@@ -707,7 +749,7 @@ def get_sat_pos(obsd, n, nav):
     Uses helper function arr_select to filter rs, dts, and var arrays according to the mask.
     Returns filtered arrays and mask.
     """
-    svh = prl.Arr1Dint(prl.MAXOBS)
+    svh = prl.Arr1Dint(max(n, prl.MAXOBS))
     rs = prl.Arr1Ddouble(6*n)
     dts = prl.Arr1Ddouble(2*n)
     var = prl.Arr1Ddouble(1*n)
@@ -716,7 +758,7 @@ def get_sat_pos(obsd, n, nav):
     for i in range(n):
         if abs(rs[6*i]) < 1e-10:
             noeph.append(i)
-    mask = list(set(range(n))-set(noeph))
+    mask = [i for i in range(n) if i not in noeph]
     nrs = arr_select(rs,mask,6)
     var = arr_select(var,mask)
     ndts = arr_select(dts,mask,2)
@@ -788,32 +830,44 @@ def prange(obs, nav, opt, var):
     if P1 == 0.0 or (opt.ionoopt == prl.IONOOPT_IFLC and P2 == 0.0):
         return 0.0
 
-    # P1-C1, P2-C2 DCB correction
-    if sys == prl.SYS_GPS or sys == prl.SYS_GLO:
-        if obs.code[0] == prl.CODE_L1C:
-            P1 += nav.cbias[sat - 1,1]  # C1->P1
-        if obs.code[1] == prl.CODE_L2C:
-            P2 += nav.cbias[sat - 1,2]  # C2->P2
+    # P1-C1, P2-C2 DCB correction (compatible with both original 2D cbias and demo5 3D cbias)
+    if hasattr(prl, "code2bias"):
+        P1 -= prl.code2bias(nav, sys, sat, int(obs.code[0]), 0)
+        if sys != prl.SYS_GAL:
+            P2 -= prl.code2bias(nav, sys, sat, int(obs.code[1]), 0)
+    elif sys == prl.SYS_GPS or sys == prl.SYS_GLO:
+        # Legacy Arr2Ddouble supports tuple indexing but has no NumPy buffer.
+        cbias = nav.cbias
+        if getattr(cbias, "ndim", 2) == 3:
+            if obs.code[0] == prl.CODE_L1C:
+                P1 += cbias[sat - 1, 0, 1]
+            if obs.code[1] == prl.CODE_L2C:
+                P2 += cbias[sat - 1, 1, 1]
+        else:
+            if obs.code[0] == prl.CODE_L1C:
+                P1 += cbias[sat - 1, 1]  # C1->P1
+            if obs.code[1] == prl.CODE_L2C:
+                P2 += cbias[sat - 1, 2]  # C2->P2
 
     if opt.ionoopt == prl.IONOOPT_IFLC:  # dual-frequency
         if sys == prl.SYS_GPS or sys == prl.SYS_QZS:  # L1-L2, G1-G2
-            gamma = (prl.FREQ1 / prl.FREQ2) ** 2
+            gamma = (_FREQ1 / _FREQ2) ** 2
             return (P2 - gamma * P1) / (1.0 - gamma)
         elif sys == prl.SYS_GLO:  # G1-G2
             gamma = (prl.FREQ1_GLO / prl.FREQ2_GLO) ** 2
             return (P2 - gamma * P1) / (1.0 - gamma)
         elif sys == prl.SYS_GAL:  # E1-E5b
-            gamma = (prl.FREQ1 / prl.FREQ7) ** 2
+            gamma = (_FREQ1 / _FREQ7) ** 2
             if prl.getseleph(prl.SYS_GAL):  # F/NAV
                 P2 -= gettgd(sat, nav, 0) - gettgd(sat, nav, 1)  # BGD_E5aE5b
             return (P2 - gamma * P1) / (1.0 - gamma)
         elif sys == prl.SYS_CMP:  # B1-B2
-            gamma = (((prl.FREQ1_CMP if obs.code[0] == prl.CODE_L2I else prl.FREQ1) / prl.FREQ2_CMP) ** 2)
+            gamma = (((prl.FREQ1_CMP if obs.code[0] == prl.CODE_L2I else _FREQ1) / prl.FREQ2_CMP) ** 2)
             b1 = gettgd(sat, nav, 0) if obs.code[0] == prl.CODE_L2I else gettgd(sat, nav, 2) if obs.code[0] == prl.CODE_L1P else gettgd(sat, nav, 2) + gettgd(sat, nav, 4)  # TGD_B1I / TGD_B1Cp / TGD_B1Cp+ISC_B1Cd
             b2 = gettgd(sat, nav, 1)  # TGD_B2I/B2bI (m)
             return ((P2 - gamma * P1) - (b2 - gamma * b1)) / (1.0 - gamma)
         elif sys == prl.SYS_IRN:  # L5-S
-            gamma = (prl.FREQ5 / prl.FREQ9) ** 2
+            gamma = (_FREQ5 / _FREQ9) ** 2
             return (P2 - gamma * P1) / (1.0 - gamma)
     else:  # single-freq (L1/E1/B1)
         var[0] = 0.3 ** 2
@@ -832,13 +886,13 @@ def prange(obs, nav, opt, var):
             b1 = gettgd(sat, nav, 0) if obs.code[0] == prl.CODE_L2I else gettgd(sat, nav, 2) if obs.code[0] == prl.CODE_L1P else gettgd(sat, nav, 2) + gettgd(sat, nav, 4)  # TGD_B1I / TGD_B1Cp / TGD_B1Cp+ISC_B1Cd
             return P1 - b1
         elif sys == prl.SYS_IRN:  # L5
-            gamma = (prl.FREQ9 / prl.FREQ5) ** 2
+            gamma = (_FREQ9 / _FREQ5) ** 2
             b1 = gettgd(sat, nav, 0)  # TGD (m)
             return P1 - gamma * b1
     return P1
 
 
-def get_atmosphere_error(gtime, satpos, satprns, nav, p):
+def get_atmosphere_error(gtime, satpos, satprns, nav, p, *, variance_model="rtklib"):
     """
     Computes modeled atmospheric delay errors (ionospheric, tropospheric) and associated observation variances for a set of satellites at a given epoch.
     Designed for use in GNSS positioning and quality control — especially in multipath-prone environments like urban canyons.
@@ -903,7 +957,7 @@ def get_atmosphere_error(gtime, satpos, satprns, nav, p):
     dtrp = prl.Arr1Ddouble(1)
     vtrp = prl.Arr1Ddouble(1)
 
-    vels = []
+    elevations = []
     vions = []
     vtrps = []
     ion_err = []
@@ -916,13 +970,12 @@ def get_atmosphere_error(gtime, satpos, satprns, nav, p):
         prl.satazel(pos,e,azel)
         prl.ionocorr(gtime,nav,satprns[i],pos,azel,prl.IONOOPT_BRDC,dion,vion)
         prl.tropcorr(gtime,nav,pos,azel,prl.TROPOPT_SAAS,dtrp,vtrp)
-        vel = RTKLIBvar(azel[1],satsys[i])
-        vels.append(vel)
+        elevations.append(azel[1])
         vions.append(vion.ptr)
         vtrps.append(vtrp.ptr)
         ion_err.append(dion.ptr)
         trop_err.append(dtrp.ptr)
-    return np.array(ion_err),np.array(trop_err), np.array(vels), np.array(vions),np.array(vtrps)
+    return np.array(ion_err),np.array(trop_err), rtklib_variance(elevations, satsys, model=variance_model), np.array(vions),np.array(vtrps)
 
 def get_sagnac_corr(satpos, p):
     """
@@ -1001,6 +1054,8 @@ def get_obs_pnt(obs, nav, prcopt=None):
     m = obs.n
     sol = prl.sol_t()
     sat = prl.Arr1Dssat_t(prl.MAXSAT)
+    if nav is None or not 0 < m <= prl.MAXOBS:
+        return sol, False, 'invalid observation count'
     sol.time = obs.data[0].time
     msg = prl.Arr1Dchar(100)
     azel = prl.Arr1Ddouble(m*2)
@@ -1153,47 +1208,63 @@ def pseudorange_observe_func(pos, dt, satpos, sdt, I, T, sagnac, sys, keep_state
     return psr, H
 
 
-def preprocess_obs(o, nav, use_cache=True):
+def preprocess_obs(o, nav, use_cache=True, *, variance_model="rtklib"):
     """
     Preprocesses GNSS observation data for positioning.
 
     Parameters:
     o (obs_t): GNSS observation data structure for one epoch.
     nav (nav_t): Navigation data structure with ephemerides and satellite biases.
-    use_cache (bool, optional): Whether to use cached results if available.
+    use_cache (bool, optional): Store the preprocessed epoch for later use.
+    variance_model (str): "rtklib" uses the active backend's measurement model.
+        "legacy" restores the previous TASGNSS elevation term.
 
     Returns:
-    dict: A dictionary containing preprocessing results and status information.
+    list: Seven fields (position, clock, velocity, drift, data, solve_data, raw_data).
+        All are None when no usable observations are available.
     """
-    o_id = id(o)
-    if o.n < 4:
-            return [[None] * 7][0]
-    # intialize with pntpos can help fix some position-related parameters, such as sagnac, ionosphere, troposphere, or it need a iteration to solve it.
-    sol, status, msg = get_obs_pnt(o,nav)
-    # if not status:
-    #     return [[None] * 7][0]
-    p = np.array([sol.rr[0],sol.rr[1],sol.rr[2]])
+    if use_cache:
+        cache_data.pop(id(o), None)
+    if nav is None or not 4 <= o.n <= prl.MAXOBS:
+        return [None] * 7
+    # Use RTKLIB's initial position for the atmospheric and Sagnac corrections.
+    sol, _, _ = get_obs_pnt(o, nav)
+    p = np.array(sol.rr[:3], dtype=float)
+    if not np.isfinite(p).all() or not p.any():
+        # The default GPS-only initialization can fail with sparse visibility.
+        opt = prl.prcopt_default
+        original_systems = opt.navsys
+        try:
+            opt.navsys = prl.SYS_ALL
+            sol, _, _ = get_obs_pnt(o, nav, opt)
+        finally:
+            opt.navsys = original_systems
+        p = np.array(sol.rr[:3], dtype=float)
+        if not np.isfinite(p).all() or not p.any():
+            return [None] * 7
     time = o.data[0].time
     satpos,sdt,var,mask = get_sat_pos(o.data,o.n,nav)
     opt = prl.prcopt_default
     vmeas = prl.Arr1Ddouble(1)
-    o.data = arr_select(o.data,mask)
-    o.n = len(mask)
-    o.nmax = o.n
+    if not mask:
+        return [None] * 7
+    # Keep the input epoch intact, including satellites not covered by this nav.
+    source = o.data
     data = []
     raw_datas = []
     sagnac = get_sagnac_corr(satpos[:,:3], p)
-    iono_error, trop_error, var_els, var_ions, var_tropos = get_atmosphere_error(time,satpos[:,:3], [o.data[i].sat for i in range(o.n)], nav, p)
+    iono_error, trop_error, var_els, var_ions, var_tropos = get_atmosphere_error(
+        time, satpos[:, :3], [source[i].sat for i in mask], nav, p, variance_model=variance_model)
     satpos_enu = ecef_to_enu_direct(satpos[:,:3],p)
     az,el = enu_to_azel(satpos_enu)
-    for i in range(o.n):
-        obsd = o.data[i]
+    for i, source_index in enumerate(mask):
+        obsd = source[source_index]
         # store raw data
         raw_data = {}
         raw_data['P'] = np.array(obsd.P[0:3])
         raw_data['L'] = np.array(obsd.L[0:3])
         raw_data['D'] = np.array(obsd.D[0:3])
-        raw_data['SNR'] = np.array(obsd.SNR[0:3])/1000
+        raw_data['SNR'] = np.array(obsd.SNR[0:3]) * _SNR_UNIT
         raw_data['LLI'] = np.array(obsd.LLI[0:3])
         raw_data['code'] = np.array(obsd.code[0:3])
 
@@ -1206,6 +1277,8 @@ def preprocess_obs(o, nav, use_cache=True):
             continue
         
         freq = prl.sat2freq(obsd.sat,obsd.code[0],nav)
+        if freq <= 0:
+            continue
 
         data.append(
             (
@@ -1218,7 +1291,7 @@ def preprocess_obs(o, nav, use_cache=True):
                 sagnac[i],
                 iono_error[i],
                 trop_error[i],
-                obsd.SNR[0]/1000,
+                obsd.SNR[0] * _SNR_UNIT,
                 var[i]+vmeas.ptr+var_els[i]+var_ions[i]+var_tropos[i],
                 az[i],
                 el[i],
@@ -1227,6 +1300,8 @@ def preprocess_obs(o, nav, use_cache=True):
             )
         )
         raw_datas.append(raw_data)
+    if not data:
+        return [None] * 7
     data = np.array(data,dtype=object)
     cdata = {
         'satpos': np.array(data[:,3].tolist()).astype(np.float64),
@@ -1239,15 +1314,97 @@ def preprocess_obs(o, nav, use_cache=True):
         'sys': data[:,2].tolist(),
         'var': data[:,10].astype(np.float64),
     }
-    p = None
-    p_t = None
-    ret_data = [None,None,None,None,data,cdata,raw_datas]
-    # if it's initialization, do not store the position and receiver clock bias
+    result = [None, None, None, None, data, cdata, raw_datas]
     if use_cache:
-        cache_data[o_id] = ret_data
-    return ret_data
+        result = _EpochEntry(o, nav, result)
+        cache_data[id(o)] = result
+    return result
 
-def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=False, wp=None, wv=None, b=None, device='cpu'):
+
+class _EpochEntry(list):
+    """Preserve the public seven-item list while tracking the lifetime of its source."""
+    def __init__(self, obs, nav, values):
+        super().__init__(values)
+        key = id(obs)
+
+        def discard(ref):
+            if getattr(cache_data.get(key), "obs_ref", None) is ref:
+                cache_data.pop(key, None)
+
+        self.obs_ref = weakref.ref(obs, discard)
+        self.nav_ref = weakref.ref(nav)
+
+    def __reduce__(self):
+        # Persist the original seven-item format without process-local weakrefs.
+        return list, (list(self),)
+
+
+def _solver_inputs(o, nav, use_cache, variance_model):
+    previous = cache_data.get(id(o)) if use_cache else None
+    # Existing clients pass precomputed seven-item lists with nav=None.
+    if previous is not None and nav is None:
+        if not isinstance(previous, _EpochEntry) or previous.obs_ref() is o:
+            return previous
+    # Both native structs expose writable views. Refresh corrections even when
+    # their identities match. Only warm-start an unchanged observation model.
+    current = preprocess_obs(o, nav, use_cache, variance_model=variance_model)
+    if (isinstance(previous, _EpochEntry) and previous.obs_ref() is o
+            and previous.nav_ref() is nav and current[5] is not None
+            and all(np.array_equal(v, previous[5][k]) for k, v in current[5].items())):
+        current[:4] = previous[:4]
+    return current
+
+
+def _insufficient_observations(cdata, raw_data):
+    if cdata is not None and len(set(cdata["sys"])) + 3 <= len(cdata["pr"]):
+        return None
+    return {
+        "status": False, "pos": np.zeros(4),
+        "msg": "insufficient satellites for the number of systems",
+        "data": {}, "solve_data": cdata if cdata is not None else {},
+        "raw_data": raw_data if raw_data is not None else [],
+    }
+
+
+def _row_scales(backend, device, n, *, w=None, weight=None, variance=None):
+    """Turn exactly one weighting convention into row multipliers."""
+    value = w if w is not None else weight if weight is not None else variance
+    values = backend.to(backend.asarray(value, dtype=backend.float64), device)
+    if values.ndim == 0:
+        values = values * backend.to(backend.ones(n, dtype=backend.float64), device)
+    if tuple(values.shape) not in ((n,), (n, 1)):
+        raise ValueError("Expected one value per processed observation")
+    values = values.reshape(-1)
+    module = backend.torch if backend.use_torch else np
+    if not module.isfinite(values).all() or backend.any(values < 0):
+        raise ValueError("Weights and scales must be finite and non-negative")
+    if variance is not None:
+        if backend.any(values == 0):
+            raise ValueError("Variances must be strictly positive")
+        return 1.0 / backend.sqrt(values)
+    if not backend.any(values > 0):
+        raise ValueError("At least one weight must be positive")
+    return backend.sqrt(values) if weight is not None else values
+
+
+def _weighted_step(backend, W, H, residual, required_rank):
+    A = backend.dot(W, H)
+    rhs = backend.dot(W, residual)
+    result = backend.linalg_lstsq(A, rhs, rcond=None)
+    # H contains a zero clock column for each unobserved constellation.
+    rank = backend.torch.linalg.matrix_rank(A.detach()) if backend.use_torch else result[2]
+    if rank < required_rank:
+        raise ValueError("Insufficient rank in the weighted observation geometry")
+    return result.solution if hasattr(result, "solution") else result[0]
+
+
+def _residual_info(residual, H, W):
+    # W is diagonal, so elementwise squaring equals W.T @ W.
+    return {"residual": residual, "H": H, "W": W, "sqrt_weight": W, "weight": W * W}
+
+
+def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=False, wp=None, wv=None, b=None, device='cpu',
+                    *, variance_model='rtklib'):
     """
     Performs Weighted Least Squares (WLS) positioning using GNSS observations.
 
@@ -1267,27 +1424,28 @@ def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=
     nav (nav_t): 
         Navigation data structure with ephemerides and satellite biases.
     use_cache (bool, optional): 
-        Whether to use cached preprocessing results. When True, if the same
-        observation object is processed multiple times, the preprocessing results (satellite positions,
-        atmospheric corrections, etc.) are cached and reused, significantly speeding up repeated calls.
+        Reuse a previous solution as a starting point when the observation
+        model is unchanged. Pass nav=None to reuse explicitly preprocessed inputs.
         Default is True.
+    variance_model (str): Use "rtklib" (default) or "legacy" for fresh preprocessing.
+        Precomputed inputs retain their stored variances.
     return_residual (bool, optional): 
-        Whether to return residuals, Jacobian matrix, and weight matrix.
+        Whether to return residuals, the Jacobian, and the row scaling matrix.
         When True, the returned dictionary includes a "residual_info" key containing:
         - "residual": Observation residuals vector
         - "H": Design matrix (Jacobian)
-        - "W": Weight matrix
+        - "W" and "sqrt_weight": Diagonal row scaling matrix.
+        - "weight": Statistical weight matrix W.T @ W.
         These can be used to compute Dilution of Precision (DOP) metrics. Default is False.
     enable_torch (bool, optional): 
         Whether to use PyTorch backend for computations. When True,
         the function uses PyTorch tensors and operations, allowing gradients to flow through the
         computation graph. This enables the use of this function in neural network training, where
         weights (wp, wv) and bias (b) can be optimized using gradient descent. Default is False.
-    wp (array-like, optional): Weight matrix for pseudorange observations. If enable_torch=True,
-        gradients will propagate through wp to the position solution, allowing wp to be optimized
-        in neural networks. Default is None (uses inverse of observation variance).
-    wv (array-like, optional): Weight matrix for Doppler observations. If enable_torch=True,
-        gradients will propagate through wv to the position solution. Default is None (uses wp*10).
+    wp (array-like, optional): One row scale per pseudorange, as for w in wls_pnt_pos.
+        None uses 1/sqrt(variance). The scalar 1 gives equal pseudorange weights.
+    wv (array-like, optional): One row scale per Doppler observation.
+        None uses 100 times the pseudorange row scales.
     b (array-like, optional): Bias vector to be subtracted from pseudorange observations. If
         enable_torch=True, gradients will propagate through b to the position solution, allowing
         b to be optimized in neural networks. Default is None (zero vector).
@@ -1307,11 +1465,11 @@ def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=
         - "residual_info" (dict, optional): Residuals and Jacobian matrix if return_residual=True
     """
     maxiter = 20
-    o_id = id(o)
-    if use_cache and o_id in cache_data:
-        p, p_t, v, v_t, data, cdata, raw_data = cache_data[o_id]
-    else:
-        p, p_t, v, v_t, data, cdata, raw_data = preprocess_obs(o, nav, use_cache)
+    inputs = _solver_inputs(o, nav, use_cache, variance_model)
+    p, p_t, v, v_t, data, cdata, raw_data = inputs
+    failure = _insufficient_observations(cdata, raw_data)
+    if failure is not None:
+        return failure
     iter = 0
 
     backend = Backend(enable_torch)
@@ -1349,35 +1507,20 @@ def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=
         b = backend.asarray(b, dtype=backend.float64).reshape(-1,1)
     b = backend.to(b, device)
 
-    # process Wpr
-    if wp is not None:
-        if isinstance(wp, (int, float)) and wp == 1:
-            W_pr = backend.eye(len(cdata['pr']), dtype=backend.float64)
-        else:
-            wp_tensor = backend.asarray(wp, dtype=backend.float64)
-            W_pr = backend.diag(wp_tensor)
-    else:
-        var = backend.asarray(cdata['var'], dtype=backend.float64)
-        W_pr = backend.diag(1.0 / backend.sqrt(var))
-
-    # process Wdop
-    if wv is not None:
-        wv_tensor = backend.asarray(wv, dtype=backend.float64)
-        W_dop = backend.diag(wv_tensor)
-    else:
-        W_dop = W_pr * 100.0 
-
-    # combine W
-    W = backend.block_diag(W_pr, W_dop)
-    W = backend.to(W, device)
-
     # ensure cdata pr and dop are tensors on the correct device
     pr_tensor = backend.asarray(cdata['pr'], dtype=backend.float64)
     dop_tensor = backend.asarray(cdata['dop'], dtype=backend.float64)
     pr_tensor = backend.to(pr_tensor, device)
     dop_tensor = backend.to(dop_tensor, device)
 
+    n = len(cdata["pr"])
+    required_rank = 3 + len(set(cdata["sys"])) + 4
     try:
+        wp_scale = _row_scales(backend, device, n, w=wp,
+                               variance=cdata["var"] if wp is None else None)
+        wv_scale = (100.0 * wp_scale if wv is None
+                    else _row_scales(backend, device, n, w=wv))
+        W = backend.block_diag(backend.diag(wp_scale), backend.diag(wv_scale))
         while iter < maxiter and backend.linalg_norm(dp) > 0.001:
             psr, H_psr = pseudorange_observe_func(
                 p, backend.dot(p_t_mask, p_t), cdata['satpos'][:,:3], cdata["sdt"][:,0],
@@ -1397,11 +1540,7 @@ def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=
             H = backend.block_diag(H_psr, H_dop)
 
 
-            # solve least squares
-            W_H = backend.dot(W, H)
-            W_r = backend.dot(W, residual)
-            result = backend.linalg_lstsq(W_H, W_r, rcond=None)
-            dp = result.solution if hasattr(result, 'solution') else result[0]
+            dp = _weighted_step(backend, W, H, residual, required_rank)
 
             # update
             p = p + backend.squeeze(dp[:3])
@@ -1422,7 +1561,7 @@ def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=
             "raw_data": raw_data
         }
 
-    if iter >= maxiter or backend.linalg_norm(dp) > 1e-3:
+    if not (backend.linalg_norm(dp) <= 1e-3):
         zero_pos = backend.zeros(4, dtype=backend.float64)
         zero_pos = backend.to(zero_pos, device)
         return {
@@ -1434,21 +1573,18 @@ def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=
             "raw_data": raw_data
         }
 
-    # store to cache
-    cache_data[o_id][0] = backend.to_numpy(p)
-    cache_data[o_id][1] = backend.to_numpy(p_t)
-    cache_data[o_id][2] = backend.to_numpy(v)
-    cache_data[o_id][3] = backend.to_numpy(v_t)
+    if use_cache:
+        inputs[:4] = [backend.to_numpy(x).copy() for x in (p, p_t, v, v_t)]
 
     # optional: return residuals and H
     if return_residual:
         psr, Hp = pseudorange_observe_func(
             p, backend.dot(p_t_mask, p_t), cdata['satpos'][:,:3], cdata["sdt"][:,0],
-            cdata['I'], cdata['T'], cdata['sagnac'], cdata['sys'], enable_torch=enable_torch
+            cdata['I'], cdata['T'], cdata['sagnac'], cdata['sys'], enable_torch=enable_torch, device=device
         )
         dop, Hd = doppler_observe_func(
             v, v_t, p, cdata['satpos'][:,:3], cdata['satpos'][:,3:],
-            cdata["sdt"][:,1], cdata['sys'], enable_torch=enable_torch
+            cdata["sdt"][:,1], cdata['sys'], enable_torch=enable_torch, device=device
         )
 
         pr_tensor = backend.asarray(cdata['pr'], dtype=backend.float64)
@@ -1460,11 +1596,7 @@ def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=
         residual_d = dop_tensor - dop
         residual = backend.vstack((residual_p, residual_d))
         H = backend.block_diag(Hp, Hd)
-        residual_info = {
-            "residual": residual,
-            "H": H,
-            "W": W
-        }
+        residual_info = _residual_info(residual, H, W)
     else:
         residual_info = {}
 
@@ -1482,7 +1614,8 @@ def wls_pnt_pos_vel(o, nav, use_cache=True, return_residual=False, enable_torch=
     }
 
 
-def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=False, w=None, b=None, device='cpu'):
+def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=False, w=None, b=None, device='cpu',
+                *, variance=None, weight=None, variance_model='rtklib'):
     """
     Performs Weighted Least Squares (WLS) positioning using GNSS observations.
 
@@ -1502,25 +1635,34 @@ def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fals
     nav (nav_t): 
         Navigation data structure with ephemerides and satellite biases.
     use_cache (bool, optional): 
-        Whether to use cached preprocessing results. When True, if the same
-        observation object is processed multiple times, the preprocessing results (satellite positions,
-        atmospheric corrections, etc.) are cached and reused, significantly speeding up repeated calls.
+        Reuse a previous solution as a starting point when the observation
+        model is unchanged. Pass nav=None to reuse explicitly preprocessed inputs.
         Default is True.
+    variance_model (str): Use "rtklib" (default) or "legacy" for fresh preprocessing.
+        Precomputed inputs retain their stored variances.
     return_residual (bool, optional): 
-        Whether to return residuals, Jacobian matrix, and weight matrix.
+        Whether to return residuals, the Jacobian, and the row scaling matrix.
         When True, the returned dictionary includes a "residual_info" key containing:
         - "residual": Observation residuals vector
         - "H": Design matrix (Jacobian)
-        - "W": Weight matrix
+        - "W" and "sqrt_weight": Diagonal row scaling matrix.
+        - "weight": Statistical weight matrix W.T @ W.
         These can be used to compute Dilution of Precision (DOP) metrics. Default is False.
     enable_torch (bool, optional): 
         Whether to use PyTorch backend for computations. When True,
         the function uses PyTorch tensors and operations, allowing gradients to flow through the
         computation graph. This enables the use of this function in neural network training, where
         weights (w) and bias (b) can be optimized using gradient descent. Default is False.
-    w (array-like, optional): Weight matrix for pseudorange observations. If enable_torch=True,
-        gradients will propagate through w to the position solution, allowing wp to be optimized
-        in neural networks. Default is None (uses inverse of observation variance).
+    w (array-like, optional): One-dimensional vector of row scales in processed
+        observation order. Each scale multiplies both the corresponding row of H
+        and its residual, so the effective statistical weight is w[i]**2.
+        None uses 1/sqrt(variance). The scalar 1 selects ordinary least squares.
+        For inverse variances from goGPSW or RTKLIBW, pass their square roots.
+        PyTorch gradients propagate through the supplied scales.
+    weight (array-like, optional): Statistical weights such as goGPSW(features).
+        The solver takes their square roots. At least one must be positive.
+    variance (array-like, optional): Positive observation variances. Supply only
+        one of w, weight and variance. Each replaces the default weighting.
     b (array-like, optional): Bias vector to be subtracted from pseudorange observations. If
         enable_torch=True, gradients will propagate through b to the position solution, allowing
         b to be optimized in neural networks. Default is None (zero vector).
@@ -1538,25 +1680,14 @@ def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fals
         - "raw_data" (dict): Raw observation data
         - "residual_info" (dict, optional): Residuals and Jacobian matrix if return_residual=True
     """
+    if sum(v is not None for v in (w, weight, variance)) > 1:
+        raise ValueError("Pass only one of w, weight or variance")
     maxiter = 20
-    o_id = id(o)
-    if use_cache and o_id in cache_data:
-        p, p_t, v, v_t, data, cdata, raw_data = cache_data[o_id]
-    else:
-        p, p_t, v, v_t, data, cdata, raw_data = preprocess_obs(o, nav, use_cache)
-    
-    # test cdata['sys'], check the number of systems and the number of unknowns
-    if np.unique(cdata['sys']).shape[0] + 3 > cdata['pr'].shape[0]:
-        return {
-            "status": False,
-            "pos": np.zeros(4),
-            "msg": "insufficient satellites for the number of systems",
-            "data": {},
-            "solve_data": cdata,
-            "raw_data": raw_data
-        }
-
-    
+    inputs = _solver_inputs(o, nav, use_cache, variance_model)
+    p, p_t, v, v_t, data, cdata, raw_data = inputs
+    failure = _insufficient_observations(cdata, raw_data)
+    if failure is not None:
+        return failure
     iter = 0
 
     backend = Backend(enable_torch)
@@ -1591,25 +1722,16 @@ def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fals
         b = backend.asarray(b, dtype=backend.float64).reshape(-1,1)
     b = backend.to(b, device)
 
-    # process Wpr
-    if w is not None:
-        if isinstance(w, (int, float)) and w == 1:
-            W_pr = backend.eye(len(cdata['pr']), dtype=backend.float64)
-        else:
-            w_tensor = backend.asarray(w, dtype=backend.float64)
-            W_pr = backend.diag(w_tensor)
-    else:
-        var = backend.asarray(cdata['var'], dtype=backend.float64)
-        W_pr = backend.diag(1.0 / backend.sqrt(var))
-
-
-    W = backend.to(W_pr, device)
-
     # ensure cdata pr and dop are tensors on the correct device
     pr_tensor = backend.asarray(cdata['pr'], dtype=backend.float64)
     pr_tensor = backend.to(pr_tensor, device)
 
+    n = len(cdata["pr"])
+    required_rank = 3 + len(set(cdata["sys"]))
     try:
+        if w is None and weight is None and variance is None:
+            variance = cdata["var"]
+        W = backend.diag(_row_scales(backend, device, n, w=w, weight=weight, variance=variance))
         while iter < maxiter and backend.linalg_norm(dp) > 0.001:
             psr, H = pseudorange_observe_func(
                 p, backend.dot(p_t_mask, p_t), cdata['satpos'][:,:3], cdata["sdt"][:,0],
@@ -1622,11 +1744,7 @@ def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fals
             residual = p_residual
 
 
-            # solve least squares
-            W_H = backend.dot(W, H)
-            W_r = backend.dot(W, residual)
-            result = backend.linalg_lstsq(W_H, W_r, rcond=None)
-            dp = result.solution if hasattr(result, 'solution') else result[0]
+            dp = _weighted_step(backend, W, H, residual, required_rank)
 
             # update
             p = p + backend.squeeze(dp[:3])
@@ -1645,7 +1763,7 @@ def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fals
             "raw_data": raw_data
         }
 
-    if iter >= maxiter or backend.linalg_norm(dp) > 1e-3:
+    if not (backend.linalg_norm(dp) <= 1e-3):
         zero_pos = backend.zeros(4, dtype=backend.float64)
         zero_pos = backend.to(zero_pos, device)
         return {
@@ -1657,27 +1775,21 @@ def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fals
             "raw_data": raw_data
         }
 
-    # store to cache
-    cache_data[o_id][0] = backend.to_numpy(p)
-    cache_data[o_id][1] = backend.to_numpy(p_t)
-
+    if use_cache:
+        inputs[:2] = [backend.to_numpy(x).copy() for x in (p, p_t)]
 
     # optional: return residuals and H
     if return_residual:
         psr, H = pseudorange_observe_func(
             p, backend.dot(p_t_mask, p_t), cdata['satpos'][:,:3], cdata["sdt"][:,0],
-            cdata['I'], cdata['T'], cdata['sagnac'], cdata['sys'], enable_torch=enable_torch
+            cdata['I'], cdata['T'], cdata['sagnac'], cdata['sys'], enable_torch=enable_torch, device=device
         )
 
         pr_tensor = backend.asarray(cdata['pr'], dtype=backend.float64)
         pr_tensor = backend.to(pr_tensor, device)
 
         residual = pr_tensor - psr - b
-        residual_info = {
-            "residual": residual,
-            "H": H,
-            "W": W
-        }
+        residual_info = _residual_info(residual, H, W)
     else:
         residual_info = {}
 
@@ -1694,7 +1806,7 @@ def wls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fals
 
 
 def irls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=False, 
-                 robust_kernel=None, b=None, device='cpu'):
+                 robust_kernel=None, b=None, device='cpu', *, variance_model='rtklib'):
     """
     Performs Iterative Reweighted Least Squares (IRLS) positioning using GNSS observations with robust estimation.
 
@@ -1715,16 +1827,18 @@ def irls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fal
     nav (nav_t): 
         Navigation data structure with ephemerides and satellite biases.
     use_cache (bool, optional): 
-        Whether to use cached preprocessing results. When True, if the same
-        observation object is processed multiple times, the preprocessing results (satellite positions,
-        atmospheric corrections, etc.) are cached and reused, significantly speeding up repeated calls.
+        Reuse a previous solution as a starting point when the observation
+        model is unchanged. Pass nav=None to reuse explicitly preprocessed inputs.
         Default is True.
+    variance_model (str): Use "rtklib" (default) or "legacy" for fresh preprocessing.
+        Precomputed inputs retain their stored variances.
     return_residual (bool, optional): 
-        Whether to return residuals, Jacobian matrix, and weight matrix.
+        Whether to return residuals, the Jacobian, and the row scaling matrix.
         When True, the returned dictionary includes a "residual_info" key containing:
         - "residual": Observation residuals vector
         - "H": Design matrix (Jacobian)
-        - "W": Weight matrix
+        - "W" and "sqrt_weight": Diagonal row scaling matrix.
+        - "weight": Statistical weight matrix W.T @ W.
         These can be used to compute Dilution of Precision (DOP) metrics. Default is False.
     enable_torch (bool, optional): 
         Whether to use PyTorch backend for computations. When True,
@@ -1732,9 +1846,9 @@ def irls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fal
         computation graph. This enables the use of this function in neural network training, where
         weights (w) and bias (b) can be optimized using gradient descent. Default is False.
     robust_kernel (callable, optional): 
-        Robust kernel function that takes residuals as input and returns weights.
-        Function signature: weights = kernel(residuals)
-        If None, uses standard least squares without robust weighting. Default is None.
+        Return one statistical weight per residual. IRLS computes the row
+        scales as sqrt(kernel(residuals) / variance). With None, the solver
+        uses the default inverse-variance weighting without a robust kernel.
     b (array-like, optional): Bias vector to be subtracted from pseudorange observations. If
         enable_torch=True, gradients will propagate through b to the position solution, allowing
         b to be optimized in neural networks. Default is None (zero vector).
@@ -1753,24 +1867,11 @@ def irls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fal
         - "residual_info" (dict, optional): Residuals and Jacobian matrix if return_residual=True
     """
     maxiter = 100
-    o_id = id(o)
-    if use_cache and o_id in cache_data:
-        p, p_t, v, v_t, data, cdata, raw_data = cache_data[o_id]
-    else:
-        p, p_t, v, v_t, data, cdata, raw_data = preprocess_obs(o, nav, use_cache)
-    
-    # test cdata['sys'], check the number of systems and the number of unknowns
-    if np.unique(cdata['sys']).shape[0] + 3 > cdata['pr'].shape[0]:
-        return {
-            "status": False,
-            "pos": np.zeros(4),
-            "msg": "insufficient satellites for the number of systems",
-            "data": {},
-            "solve_data": cdata,
-            "raw_data": raw_data
-        }
-
-    
+    inputs = _solver_inputs(o, nav, use_cache, variance_model)
+    p, p_t, v, v_t, data, cdata, raw_data = inputs
+    failure = _insufficient_observations(cdata, raw_data)
+    if failure is not None:
+        return failure
     iter = 0
 
     backend = Backend(enable_torch)
@@ -1805,15 +1906,15 @@ def irls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fal
         b = backend.asarray(b, dtype=backend.float64).reshape(-1,1)
     b = backend.to(b, device)
 
-    # Initialize base weight matrix using observation variance
-    var = backend.asarray(cdata['var'], dtype=backend.float64)
-    W_base = backend.diag(1.0 / var)
-
     # ensure cdata pr and dop are tensors on the correct device
     pr_tensor = backend.asarray(cdata['pr'], dtype=backend.float64)
     pr_tensor = backend.to(pr_tensor, device)
 
+    n = len(cdata["pr"])
+    required_rank = 3 + len(set(cdata["sys"]))
     try:
+        base_scale = _row_scales(backend, device, n, variance=cdata["var"])
+        W_base = backend.diag(base_scale)
         while iter < maxiter and backend.linalg_norm(dp) > 0.001:
             psr, H = pseudorange_observe_func(
                 p, backend.dot(p_t_mask, p_t), cdata['satpos'][:,:3], cdata["sdt"][:,0],
@@ -1826,18 +1927,12 @@ def irls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fal
 
             # Apply robust kernel function if provided
             if robust_kernel is not None:
-                # Compute robust weights from residuals
-                robust_weights = robust_kernel(p_residual)
-                # Combine with base weights
-                W = backend.diag(robust_weights)
+                robust_scale = _row_scales(backend, device, n, weight=robust_kernel(p_residual))
+                W = backend.diag(base_scale * robust_scale)
             else:
                 W = W_base
 
-            # solve least squares
-            W_H = backend.dot(W, H)
-            W_r = backend.dot(W, residual)
-            result = backend.linalg_lstsq(W_H, W_r, rcond=None)
-            dp = result.solution if hasattr(result, 'solution') else result[0]
+            dp = _weighted_step(backend, W, H, residual, required_rank)
 
             # update
             p = p + backend.squeeze(dp[:3])
@@ -1856,7 +1951,7 @@ def irls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fal
             "raw_data": raw_data
         }
 
-    if iter > maxiter or backend.linalg_norm(dp) > 1e-2:
+    if not (backend.linalg_norm(dp) <= 1e-3):
         zero_pos = backend.zeros(4, dtype=backend.float64)
         zero_pos = backend.to(zero_pos, device)
         return {
@@ -1868,27 +1963,21 @@ def irls_pnt_pos(o, nav, use_cache=True, return_residual=False, enable_torch=Fal
             "raw_data": raw_data
         }
 
-    # store to cache
-    cache_data[o_id][0] = backend.to_numpy(p)
-    cache_data[o_id][1] = backend.to_numpy(p_t)
-
+    if use_cache:
+        inputs[:2] = [backend.to_numpy(x).copy() for x in (p, p_t)]
 
     # optional: return residuals and H
     if return_residual:
         psr, H = pseudorange_observe_func(
             p, backend.dot(p_t_mask, p_t), cdata['satpos'][:,:3], cdata["sdt"][:,0],
-            cdata['I'], cdata['T'], cdata['sagnac'], cdata['sys'], enable_torch=enable_torch
+            cdata['I'], cdata['T'], cdata['sagnac'], cdata['sys'], enable_torch=enable_torch, device=device
         )
 
         pr_tensor = backend.asarray(cdata['pr'], dtype=backend.float64)
         pr_tensor = backend.to(pr_tensor, device)
 
         residual = pr_tensor - psr - b
-        residual_info = {
-            "residual": residual,
-            "H": H,
-            "W": W
-        }
+        residual_info = _residual_info(residual, H, W)
     else:
         residual_info = {}
 

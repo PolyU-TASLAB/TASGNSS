@@ -1,9 +1,17 @@
 # TAS-GNSS Python Package
 
-A Python package for GNSS positioning and processing by [Trustworthy AI and Autonomous Systems (TAS) Laboratory](https://polyu-taslab.github.io/), The Hong Kong Polytechnic Univerisity.
+A Python package for GNSS positioning and processing by [Trustworthy AI and Autonomous Systems (TAS) Laboratory](https://polyu-taslab.github.io/), The Hong Kong Polytechnic University.
 
 
 ## News
+
+### 0.1.6
+
+- **Backend compatibility (`pyrtklib` & `pyrtklib5` `0.3.0`)**: The default backend supports `pyrtklib` `0.2.7` and `0.3.0` (RTKLIB `2.4.3-b34`). For the demo5 backend (RTKLIB demo5 `v2.5.1` in `pyrtklib5 0.3.0`, also compatible with `0.2.8`), install `pip install -U "tasgnss[demo5]"` and set `rtklib=demo5` before importing `tasgnss`. Adapts `SNR` dB-Hz scaling (`SNR_UNIT`), `code2bias` / 3D `cbias`, and demo5 frequency macros automatically.
+- **Non-destructive preprocessing & lifetime-safe caching**: `preprocess_obs` preserves the caller's `obs_t` in place, retries multi-GNSS (`SYS_ALL`) initialization when GPS-only SPP fails without mutating global defaults, and tracks cached epochs with weak references so entries auto-evict on garbage collection. With `nav` supplied, solvers refresh corrections (reflecting in-place zero-copy edits) and warm-start unchanged models; `use_cache=False` bypasses all cache reads/writes, and precomputed seven-item `cache_data[id(o)]` entries remain supported with `nav=None`.
+- **Unified WLS/IRLS weighting & variance models**: `wls_pnt_pos` accepts explicit `variance=...`, statistical `weight=...`, or row-scale `w=...` with weighted geometry rank checks (`status=False` on rank deficiency or invalid weights). Added vectorized `gogps_variance` / `gogps_weight` (`"paper"` and `"matlab"` profiles) and `rtklib_variance` / `rtklib_weight` (`"rtklib"` and `"legacy"` models). `irls_pnt_pos` now combines robust kernel weights with inverse measurement variance.
+- **ROS wrapper & public exports**: Fixed 15-tuple observation unpacking, `time2gpst` GPS week/TOW calculation, per-satellite `raw_data` indexing, and backend-aware `prl` import in `ros_wrapper_node.py`; exported `wls_pnt_pos_vel` in `tasgnss.__all__`.
+
 
 ### 2025.11.07
 * Fix a ciritical bug in solver (torch.pinv(A)->torch.linalg.pinv(A))
@@ -12,7 +20,7 @@ A Python package for GNSS positioning and processing by [Trustworthy AI and Auto
 ### 2025.10.02
 We now support switching between RTKLIB backends. Set the environment variable rtklib to "demo5" to use pyrtklib5 (based on [rtklib_demo5 2.5.0 EX](https://github.com/rtklibexplorer/RTKLIB)). If unset or set to any other value, the library will default to the original pyrtklib, which is built on RTKLIB 2.4.3.
 This update enables users to choose the backend that best fits their application — whether for compatibility or to leverage new features in the demo5 branch.
-If you want to use the latest version (0.2.8 with rtklib 2.5.0 EX), please update via:
+To update the demo5 backend, run
 ```
 pip install -U pyrtklib5
 ```
@@ -35,6 +43,8 @@ Install the package using pip online:
 
 ```bash
 pip install tasgnss
+# Or include the RTKLIB demo5 backend (pyrtklib5):
+pip install "tasgnss[demo5]"
 ```
 or install by github clone:
 
@@ -64,6 +74,48 @@ You can try to run the example:
 ```bash
 cd example && python3 example.py
 ```
+
+### Custom WLS weights
+
+Choose one input to `wls_pnt_pos` in processed observation order.
+For an observation with variance 4, the three equivalent calls are
+
+| Argument | Meaning | Example |
+|---|---|---|
+| `variance` | Positive variance | `variance=4` |
+| `weight` | Statistical weight, typically inverse variance | `weight=0.25` |
+| `w` | Existing row scale applied to both the Jacobian and residual | `w=0.5` |
+
+Omitting all three uses the total variance from preprocessing. Use `w=1`
+for ordinary least squares. The goGPS baseline can pass inverse variances
+directly to `weight` for an epoch `o` and navigation data `nav`.
+
+```python
+import numpy as np
+import tasgnss as tas
+
+data = tas.preprocess_obs(o, nav)[4]
+if data is not None:
+    # SNR in dB-Hz and elevation in radians, in the solver's row order
+    features = data[:, [9, 12]].astype(np.float64)
+    precision = tas.goGPSW(features)
+    result = tas.wls_pnt_pos(o, None, weight=precision, use_cache=True)
+```
+
+The default goGPS profile keeps the paper parameters used by TDL-GNSS
+(`a=20`, `A=30`, thresholds 10 and 50 dB-Hz). For the legacy MATLAB
+standalone combined model, use `tas.goGPSW(features, model="matlab")`.
+It uses `a=30` and falls back to equal weights for an epoch with all-zero
+SNR or all-zero elevation. In both profiles the full variance factor is 1
+at and above 50 dB-Hz.
+
+Existing learned scales still go directly to `w`, `wp` or `wv`.
+When using `w` with inverse variances, pass `w=np.sqrt(precision)`.
+Check `result["status"]` for invalid weights or insufficient rank.
+The RTKLIB elevation variance now follows the selected backend's
+single-frequency defaults. To reproduce the earlier elevation term, use
+`RTKLIBvar(el, sys, model="legacy")` or `variance_model="legacy"` during
+preprocessing or solving with fresh navigation data.
 
 ## ROS Wrapper Usage
 

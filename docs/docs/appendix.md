@@ -31,9 +31,48 @@ where $\mathbf{H}$ is the design matrix (Jacobian matrix), and $\Delta\mathbf{x}
 
 $$ \Delta\mathbf{x} = (\mathbf{H}^T \mathbf{W} \mathbf{H})^{-1} \mathbf{H}^T \mathbf{W} \mathbf{P} $$
 
-where $\mathbf{W}$ is the weight matrix, typically the inverse of the observation variance. In practice, the code uses `backend.linalg_lstsq` to directly solve $\mathbf{W}\mathbf{H} \Delta\mathbf{x} = \mathbf{W}\mathbf{P}$, avoiding explicit matrix inversion.
+For independent observations with variances $v_i$, the statistical weight matrix is
+$\mathbf{W} = \operatorname{diag}(1/v_i)$. The solver scales each equation by
+$w_i = 1/\sqrt{v_i}$. With $\mathbf{D} = \operatorname{diag}(w_i)$, we have
+$\mathbf{W} = \mathbf{D}^T\mathbf{D}$. The solver uses least squares on the scaled system
 
-After solving for $\Delta\mathbf{x}$, the state vector is updated as: $\mathbf{x} = \mathbf{x}_0 + \Delta\mathbf{x}$. This process is iterated until convergence $||\Delta{x}<10^{-4}||$.
+$$ \mathbf{D}\mathbf{H}\Delta\mathbf{x} \approx \mathbf{D}\mathbf{P}. $$
+
+The argument `w` in `wls_pnt_pos` contains the row scales $w_i$.
+`residual_info["W"]` and `residual_info["sqrt_weight"]` both hold
+$\mathbf{D}$, while `residual_info["weight"]` holds $\mathbf{W}$.
+For example, an observation with
+variance 4 gets a row scale of 0.5 and a statistical weight of 0.25.
+
+Both `goGPSW` and `RTKLIBW` return statistical weights. Use
+`weight=tas.goGPSW(features)` for an array with SNR in dB-Hz and
+elevation in radians. With `RTKLIBW`, each input row contains the
+constellation letter and elevation in radians. Keep the observations
+in the order returned by `preprocess_obs`. The inputs `wp` and `wv`
+in `wls_pnt_pos_vel` are row scales, like `w`.
+
+The solver updates $\mathbf{x} \leftarrow \mathbf{x} + \Delta\mathbf{x}$
+until $\|\Delta\mathbf{x}\| \leq 10^{-3}$ or it reaches the iteration limit.
+
+### goGPS standalone weighting
+
+The paper profile preserves TDL-GNSS's calibration with `a=20`. The optional
+`model="matlab"` profile uses the [legacy MATLAB parameter constants](https://github.com/goGPS-Project/goGPS_MATLAB/blob/620096f100ba264c252cddb21dd8a29d09eeb248/goGPS/obj/settings/Main_Settings.m#L93)
+with `a=30`. Both use the combined SNR and elevation formula from
+[cofactor_matrix_SA, branch 4](https://github.com/goGPS-Project/goGPS_MATLAB/blob/620096f100ba264c252cddb21dd8a29d09eeb248/goGPS/positioning/cofactor_matrix_SA.m#L55-L84).
+At SNR ≥ 50 dB-Hz the entire variance factor becomes 1, even at low elevation.
+Pass one epoch at a time for MATLAB's all-zero SNR or elevation fallback.
+TASGNSS expects radians. The MATLAB function takes degrees.
+
+The [MATLAB standalone solver](https://github.com/goGPS-Project/goGPS_MATLAB/blob/620096f100ba264c252cddb21dd8a29d09eeb248/goGPS/positioning/least_squares/LS_SA_code.m#L131-L146)
+uses the inverse cofactor matrix once. The following inputs give the same
+objective for finite positive factors `q`.
+
+| Input data | TASGNSS call |
+|---|---|
+| Variance factors | `tas.wls_pnt_pos(o, nav, variance=q)` |
+| Statistical weights | `tas.wls_pnt_pos(o, nav, weight=1/q)` |
+| Row scales | `tas.wls_pnt_pos(o, nav, w=1/np.sqrt(q))` |
 
 ### Corrections Required in Practical GNSS Applications
 
@@ -119,35 +158,47 @@ The most common DOP metrics are:
 
 ### DOP Calculation
 
-DOP values can be calculated from the covariance matrix of the estimated parameters. The covariance matrix is computed as:
+For geometry-only DOP, use unit weights. For weighted estimates, use
+$\mathbf{W} = \mathbf{D}^T\mathbf{D}$, where $\mathbf{D}$ is the row scaling
+matrix returned in `residual_info["W"]`. With a full-rank design matrix,
+the inverse normal matrix is
 
-$$ \mathbf{C} = (\mathbf{H}^T \mathbf{W} \mathbf{H})^{-1} $$
+$$ \mathbf{C} = (\mathbf{H}^T \mathbf{W} \mathbf{H})^{-1}
+              = ((\mathbf{D}\mathbf{H})^T (\mathbf{D}\mathbf{H}))^{-1}. $$
 
-where $\mathbf{H}$ is the design matrix (Jacobian) and $\mathbf{W}$ is the weight matrix.
+The position columns of $\mathbf{H}$ use ECEF coordinates. Rotate the
+position block of $\mathbf{C}$ into the local east, north, up frame before
+computing horizontal and vertical DOP. Each observed constellation has its
+own clock column. Remove unused clock columns before checking rank.
 
-The DOP values are then calculated as:
+For a single clock and unit weights, let $C_{EE}$, $C_{NN}$ and $C_{UU}$
+denote the diagonal entries after rotation, and $C_{tt}$ the clock entry
+with clock bias expressed in metres. Then
 
-- GDOP = $\sqrt{C_{11} + C_{22} + C_{33} + C_{44}}$
-- PDOP = $\sqrt{C_{11} + C_{22} + C_{33}}$
-- HDOP = $\sqrt{C_{11} + C_{22}}$
-- VDOP = $\sqrt{C_{33}}$
-- TDOP = $\sqrt{C_{44}}$
+$$ \mathrm{HDOP}=\sqrt{C_{EE}+C_{NN}},\quad \mathrm{VDOP}=\sqrt{C_{UU}},\quad
+\mathrm{TDOP}=\sqrt{C_{tt}}. $$
+
+$$ \mathrm{PDOP}=\sqrt{\mathrm{HDOP}^2+\mathrm{VDOP}^2},\quad
+\mathrm{GDOP}=\sqrt{\mathrm{PDOP}^2+\mathrm{TDOP}^2}. $$
 
 ### Using wls_pnt_pos for DOP Calculation
 
-The `wls_pnt_pos` function can be used to calculate DOP by setting `return_residual=True`. This returns the design matrix $\mathbf{H}$ and weight matrix $\mathbf{W}$ in the `residual_info` dictionary, which can then be used to compute the covariance matrix and DOP values:
+This example uses unit weights for geometric PDOP. With the default variance
+model, the same matrix calculation gives a weighted position uncertainty
+whose scale depends on the observation variances.
 
 ```python
-result = wls_pnt_pos(o, nav, return_residual=True)
+import numpy as np
+import tasgnss as tas
+
+result = tas.wls_pnt_pos(o, nav, w=1, return_residual=True)
 if result["status"]:
-    H = result["residual_info"]["H"]
-    W = result["residual_info"]["W"]
-    # Compute covariance matrix
-    C = np.linalg.inv(H.T @ W @ H)
-    # Extract DOP values
-    GDOP = np.sqrt(C[0,0] + C[1,1] + C[2,2] + C[3,3])
-    PDOP = np.sqrt(C[0,0] + C[1,1] + C[2,2])
-    HDOP = np.sqrt(C[0,0] + C[1,1])
-    VDOP = np.sqrt(C[2,2])
-    TDOP = np.sqrt(C[3,3])
+    info = result["residual_info"]
+    H = info["H"]
+    active = np.any(H[:, 3:] != 0, axis=0)
+    H = np.column_stack((H[:, :3], H[:, 3:][:, active]))
+    A = info["W"] @ H
+    if np.linalg.matrix_rank(A) == A.shape[1]:
+        C = np.linalg.inv(A.T @ A)
+        pdop = np.sqrt(np.trace(C[:3, :3]))
 ```

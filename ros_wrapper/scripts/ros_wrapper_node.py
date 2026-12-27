@@ -6,7 +6,7 @@ import os
 import time
 from ros_wrapper.msg import GnssObservation, GnssEphemMsg, GnssProcessedData
 import tasgnss
-import pyrtklib as prl
+from tasgnss.core import prl
 
 class RosWrapperNode:
     def __init__(self):
@@ -56,7 +56,7 @@ class RosWrapperNode:
                     raw_data = result[6]  # raw_data
                     
                     # Check if data is not empty
-                    if len(data) > 0:
+                    if data is not None and len(data) > 0:
                         # Publish observation messages
                         self.publish_observations(data, raw_data, o.data[0].time)
                         
@@ -75,11 +75,13 @@ class RosWrapperNode:
         """
         Publish GNSS observation messages
         """
+        week = prl.Arr1Dint(1)
+        tow = prl.time2gpst(time, week)
         for i, obs_data in enumerate(data):
             msg = GnssObservation()
             
-            # Extract data from the processed observation
-            sat, sname, s_sys, satpos, sdt, corrected_p, sagnac, iono_error, trop_error, snr, var, az, el, dop = obs_data
+            # Extract data from the processed observation (15-tuple from preprocess_obs)
+            sat, sname, s_sys, satpos, sdt, corrected_p, sagnac, iono_error, trop_error, snr, var, az, el, dop, freq = obs_data
             
             # Fill message fields
             # Handle sname which might be bytes
@@ -88,19 +90,19 @@ class RosWrapperNode:
             else:
                 msg.prn = sname
                 
-            msg.week = time.time // 604800  # Approximate GPS week
-            msg.tow = time.time % 604800    # Approximate GPS TOW
+            msg.tow = tow
+            msg.week = int(week[0])
             
             # Signal strengths (SNR) - use raw_data
-            snr_values = raw_data['SNR']
+            snr_values = raw_data[i]['SNR']
             msg.SNR = [float(s) for s in snr_values if s > 0]
             
             # Loss of lock indicators (LLI) - use raw_data
-            lli_values = raw_data['LLI']
+            lli_values = raw_data[i]['LLI']
             msg.LLI = [int(l) for l in lli_values]
             
             # Code indicators - use raw_data
-            code_values = raw_data['code']
+            code_values = raw_data[i]['code']
             # Convert code values to string representation based on RTKLIB definitions
             code_map = {
                 0: "NONE",   # obs code: none or unknown
@@ -176,7 +178,7 @@ class RosWrapperNode:
             msg.code = [code_map.get(int(c), str(int(c))) for c in code_values if int(c) in code_map]
             
             # Carrier phase cycles - use raw_data
-            l_values = raw_data['L']
+            l_values = raw_data[i]['L']
             msg.L = [float(l) for l in l_values if l != 0.0]
             
             # Pseudoranges - use processed data
@@ -194,7 +196,7 @@ class RosWrapperNode:
         Publish GNSS ephemeris messages
         """
         for i, obs_data in enumerate(data):
-            sat, sname, s_sys, satpos, sdt, corrected_p, sagnac, iono_error, trop_error, snr, var, az, el, dop = obs_data
+            sat, sname, s_sys, satpos, sdt, corrected_p, sagnac, iono_error, trop_error, snr, var, az, el, dop, freq = obs_data
             
             # Find ephemeris data for this satellite
             eph = None
@@ -312,7 +314,7 @@ if __name__ == '__main__':
         node = RosWrapperNode()
         
         # Get file paths from parameters or use defaults
-        obs_file = rospy.get_param('~obs_file', 'data/20210610/COM38_210610_025603.obs')
+        obs_file = rospy.get_param('~obs_file', 'data/20210610/test.obs')
         nav_file = rospy.get_param('~nav_file', 'data/20210610/sta/hksc161d.21*')
         
         # Get UTC time range parameters
