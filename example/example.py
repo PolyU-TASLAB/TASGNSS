@@ -1,10 +1,12 @@
+from pathlib import Path
+
 import tasgnss as tas
 import numpy as np
-import pyrtklib as prl
 import pymap3d as pm
 import matplotlib.pyplot as plt
 
-obs,nav,sta = tas.read_obs('../data/20210610/test.obs','../data/20210610/sta/hksc161d.21*')
+data_dir = Path(__file__).resolve().parents[1] / "data" / "20210610"
+obs, nav, sta = tas.read_obs(data_dir / "test.obs", data_dir / "sta" / "hksc161d.21*", strict=True)
 obss = tas.split_obs(obs,False)
 obss = tas.filter_obs(obss,1623296137.0,1623296340.0)
 print("total epochs:",len(obss))

@@ -5,7 +5,7 @@ from pathlib import Path
 this_directory = Path(__file__).parent
 setup(
     name="tasgnss",
-    version="0.1.5",
+    version="0.1.6",
     author="Runzhi Hu",
     author_email="run-zhi.hu@connect.polyu.hk",
     description="A Python package for GNSS positioning and processing by TASLAB",
@@ -18,6 +18,7 @@ setup(
         "numpy",
         "pymap3d",
     ],
+    extras_require={"demo5": ["pyrtklib5"]},
     python_requires=">=3.7",
     classifiers=[
         "Development Status :: 3 - Alpha",
@@ -31,5 +32,6 @@ setup(
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
     ],
 )
