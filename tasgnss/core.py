@@ -1,4 +1,6 @@
 import os
+import glob
+import warnings
 import weakref
 rtklib_version = os.getenv("rtklib", "origin").lower()
 if rtklib_version == "demo5":
@@ -610,26 +612,45 @@ def covecef(pos, Q):
 
 # GNSS preprocessing and positioning functions
 
-def read_obs(rcv, eph, opt = "", ref=None):
+def _rinex_exists(name):
+    # Only the diagnostic check needs a Windows extended path. Pass the
+    # original relative path to RTKLIB so its wildcard semantics stay intact.
+    if os.name == "nt":
+        full = os.path.abspath(name)
+        if len(full) >= 248 and not full.startswith(("\\\\?\\", "\\\\.\\")):
+            name = "\\\\?\\UNC\\" + full[2:] if full.startswith("\\\\") else "\\\\?\\" + full
+    folder, pattern = os.path.split(name)
+    if "*" not in pattern and "?" not in pattern:
+        return os.path.isfile(name)
+    # Square brackets in real directory names are literal to RTKLIB.
+    pattern = os.path.join(glob.escape(folder), pattern.replace("[", "[[]"))
+    return any(os.path.isfile(f) for f in glob.iglob(pattern))
+
+def read_obs(rcv, eph, opt="", ref=None, *, strict=False):
     """
     Reads GNSS observation and ephemeris data from RINEX files using RTKLIB’s internal structures.
 
     Parameters:
-    rcv (str or list of str):
+    rcv (path or sequence of paths):
         Path(s) to RINEX observation file(s) containing receiver measurements.
         These files are read as observation data (type 1 in RTKLIB).
 
-    eph (str or list of str):
+    eph (path or sequence of paths):
         Path(s) to RINEX navigation/ephemeris file(s).
         These files are read as ephemeris data (type 2 in RTKLIB).
 
     opt (str, optional):
         Options string passed to RTKLIB’s readrnx function for customized reading behavior.
-        Default is "-SYS=GCREJI" to include GPS, GLONASS, Galileo, BeiDou, QZSS, and IRNSS systems.
+        Default is an empty options string.
         
-    ref (str or list of str, optional):
+    ref (path or sequence of paths, optional):
         Path(s) to RINEX observation file(s) from a reference station, used for Real-Time Kinematic (RTK) processing.
         If provided, these are also read as type 2 (ephemeris-type) data for reference station handling.
+    strict (bool, optional):
+        Raise FileNotFoundError for missing files and OSError for failed reads.
+        By default, keep any successful reads and warn about failures on
+        Windows. Relative paths use the current working directory. A wildcard
+        is treated as one input.
 
     Returns:
     obs_t: RTKLIB structure containing GNSS observation data (pseudorange, carrier phase, etc.).
@@ -645,10 +666,35 @@ def read_obs(rcv, eph, opt = "", ref=None):
         for path in files if isinstance(files, (list, tuple)) else (files,):
             if isinstance(path, os.PathLike):
                 path = os.fspath(path)
-            if os.name == "nt" and isinstance(path, str):
-                # Older RTKLIB wildcard expansion only recognizes backslashes.
+            # POSIX RTKLIB matches filename patterns case-insensitively.
+            # A Python glob precheck could reject files that RTKLIB accepts.
+            if os.name == "nt" and isinstance(path, (str, bytes)) and path:
+                if isinstance(path, bytes):
+                    # Match RTKLIB's UTF-8 first, Windows ANSI fallback.
+                    try:
+                        path = path.decode("utf-8")
+                    except UnicodeDecodeError:
+                        path = path.decode("mbcs", errors="replace")
                 path = path.replace("/", os.sep)
-            prl.readrnx(path, receiver, opt, obs, nav, sta)
+                if not _rinex_exists(path):
+                    message = f"No matching RINEX file for {os.path.abspath(path)}"
+                    if strict:
+                        raise FileNotFoundError(message)
+                    warnings.warn(message, RuntimeWarning, stacklevel=2)
+                    continue
+            # RTKLIB reports the last file's status for wildcard inputs.
+            before = (obs.n, nav.n, nav.ng, nav.ns)
+            status = prl.readrnx(path, receiver, opt, obs, nav, sta)
+            if status < 0 or (status == 0 and before == (obs.n, nav.n, nav.ng, nav.ns)):
+                if os.name != "nt" and not strict:
+                    continue
+                label = os.path.abspath(os.fsdecode(path)) if isinstance(path, (str, bytes)) else str(path)
+                if strict and isinstance(path, (str, bytes)) and path and not _rinex_exists(os.fsdecode(path)):
+                    raise FileNotFoundError(f"No matching RINEX file for {label}")
+                message = f"RTKLIB could not read RINEX input {label} (status {status})"
+                if strict:
+                    raise OSError(message)
+                warnings.warn(message, RuntimeWarning, stacklevel=2)
     return obs,nav,sta
 
 

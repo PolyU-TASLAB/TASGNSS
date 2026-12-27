@@ -7,9 +7,10 @@ A Python package for GNSS positioning and processing by [Trustworthy AI and Auto
 
 ### 0.1.6
 
-**`0.1.6` is a major reliability and interface upgrade** designed to pair with the overhauled **`pyrtklib` / `pyrtklib5` `v0.3.0`** architecture (which replaces raw C pointer wrappers with AddressSanitizer-verified memory safety and a brand-new zero-copy NumPy interface, keeping legacy `Arr1D*` / `.ptr` only for backward compatibility). On the `TASGNSS` side, `0.1.6` eliminates in-place observation mutation and Python `id()`-reuse cache hazards via `weakref`-tracked epoch lifetimes that automatically reflect zero-copy edits, while introducing **new, unambiguous public interfaces** for weighting and variance modeling (`wls_pnt_pos(..., weight=..., variance=...)`, `gogps_variance` / `gogps_weight`, and `rtklib_variance` / `rtklib_weight`). **New code should use these explicit interfaces**; the older `goGPSvar` / `goGPSW` / `RTKLIBvar` / `RTKLIBW` helpers, row-scale `w=`, `nav=None` precomputed cache entries, and legacy `pyrtklib 0.2.7` / `pyrtklib5 0.2.8` backends remain supported **for backward compatibility**.
+**`0.1.6` is a major reliability and interface upgrade** designed to pair with the overhauled **`pyrtklib` / `pyrtklib5` `v0.3.0`** architecture (which replaces raw C pointer wrappers with AddressSanitizer-verified memory safety, a brand-new zero-copy NumPy interface, and full Windows Unicode / long-path support, keeping legacy `Arr1D*` / `.ptr` only for backward compatibility). On the `TASGNSS` side, `0.1.6` eliminates in-place observation mutation and Python `id()`-reuse cache hazards via `weakref`-tracked epoch lifetimes that automatically reflect zero-copy edits, adds native `pathlib.Path` and Windows Unicode/long-path RINEX loading with `strict` diagnostics, and introduces **new, unambiguous public interfaces** for weighting and variance modeling (`wls_pnt_pos(..., weight=..., variance=...)`, `gogps_variance` / `gogps_weight`, and `rtklib_variance` / `rtklib_weight`). **New code should use these explicit interfaces**; the older `goGPSvar` / `goGPSW` / `RTKLIBvar` / `RTKLIBW` helpers, row-scale `w=`, `nav=None` precomputed cache entries, and legacy `pyrtklib 0.2.7` / `pyrtklib5 0.2.8` backends remain supported **for backward compatibility**.
 
 - **Backend compatibility (`pyrtklib` & `pyrtklib5` `0.3.0`)**: The default backend supports `pyrtklib` `0.2.7` and `0.3.0` (RTKLIB `2.4.3-b34`). For the demo5 backend (RTKLIB demo5 `v2.5.1` in `pyrtklib5 0.3.0`, also compatible with `0.2.8`), install `pip install -U "tasgnss[demo5]"` and set `rtklib=demo5` before importing `tasgnss`. Adapts `SNR` dB-Hz scaling (`SNR_UNIT`), `code2bias` / 3D `cbias`, and demo5 frequency macros automatically.
+- **Full Windows Unicode, long-path & `pathlib.Path` support**: Paired with `pyrtklib` / `pyrtklib5` `0.3.0`, `tas.read_obs` natively accepts `pathlib.Path`, `str`, `bytes` (UTF-8 and legacy Windows ANSI/GBK), and sequences of paths with either `/` or `\` separators—supporting **Chinese / non-ASCII directory and file names**, literal bracketed folder names (e.g., `[exp]`), wildcards (`*` / `?`), and **Windows paths exceeding 260 characters (`MAX_PATH`)**, plus `RuntimeWarning` or `strict=True` (`FileNotFoundError` / `OSError`) diagnostics.
 - **Non-destructive preprocessing & lifetime-safe caching**: `preprocess_obs` preserves the caller's `obs_t` in place, retries multi-GNSS (`SYS_ALL`) initialization when GPS-only SPP fails without mutating global defaults, and tracks cached epochs with weak references so entries auto-evict on garbage collection. With `nav` supplied, solvers refresh corrections (reflecting in-place zero-copy edits) and warm-start unchanged models; `use_cache=False` bypasses all cache reads/writes, and precomputed seven-item `cache_data[id(o)]` entries remain supported with `nav=None`.
 - **Unified WLS/IRLS weighting & variance models**: `wls_pnt_pos` accepts explicit `variance=...`, statistical `weight=...`, or row-scale `w=...` with weighted geometry rank checks (`status=False` on rank deficiency or invalid weights). Added vectorized `gogps_variance` / `gogps_weight` (`"paper"` and `"matlab"` profiles) and `rtklib_variance` / `rtklib_weight` (`"rtklib"` and `"legacy"` models). `irls_pnt_pos` now combines robust kernel weights with inverse measurement variance.
 - **ROS wrapper & public exports**: Fixed 15-tuple observation unpacking, `time2gpst` GPS week/TOW calculation, per-satellite `raw_data` indexing, and backend-aware `prl` import in `ros_wrapper_node.py`; exported `wls_pnt_pos_vel` in `tasgnss.__all__`.
@@ -76,6 +77,28 @@ You can try to run the example:
 ```bash
 cd example && python3 example.py
 ```
+
+### File paths
+
+`tas.read_obs` accepts strings, `pathlib.Path` objects, or lists and tuples of
+paths. Relative paths use the current working directory. In a script, anchor
+the data directory at `Path(__file__).resolve().parent` when appropriate.
+For Windows paths containing non-ASCII characters, use pyrtklib or pyrtklib5
+0.3.0 or newer.
+
+```python
+from pathlib import Path
+import tasgnss as tas
+
+folder = Path("D:/GNSS 数据/20210610")
+obs, nav, sta = tas.read_obs(folder / "test.obs", folder / "sta" / "*.21*", strict=True)
+```
+
+By default, successful reads are kept. Windows also warns about missing
+or unreadable inputs. Linux and macOS keep the original RTKLIB filename
+matching and quiet failure behavior. On all platforms, use `strict=True`
+to raise `FileNotFoundError` for missing inputs or `OSError` for failed reads.
+Each wildcard is one input.
 
 ### Custom WLS weights
 
